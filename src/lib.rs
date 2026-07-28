@@ -13,6 +13,13 @@
 //! using Win32 `CreateEvent` on Windows, `eventfd` on Linux, `kqueue` on macOS/BSD, and a pipe-based
 //! fallback on other platforms. The `eventfd`, `kqueue` and `pipe` implementations implement `AsFd` and `AsRawFd`,
 //! while the Win32 implementation implements `AsHandle` and `AsRawHandle`.
+//!
+//! # Async / tokio integration
+//!
+//! With the `tokio` feature enabled, [`AutoResetEvent::async_listener`] returns an
+//! [`AutoResetEventAsyncListener`] that provides an `async fn wait()` method integrated with the
+//! tokio runtime. On Unix platforms this uses [`tokio::io::unix::AsyncFd`]; on Windows it uses
+//! `RegisterWaitForSingleObject` so no tokio thread is blocked.
 
 // Set on linux/android
 #[cfg(all(
@@ -93,3 +100,15 @@ mod pipe;
     ))
 ))]
 pub use pipe::AutoResetEvent;
+
+// Async listener — tokio feature
+#[cfg(all(feature = "tokio", unix))]
+mod tokio_listener_unix;
+#[cfg(all(feature = "tokio", unix))]
+pub use tokio_listener_unix::AutoResetEventAsyncListener;
+
+#[cfg(all(feature = "tokio", windows))]
+mod tokio_listener_windows;
+#[cfg(all(feature = "tokio", windows))]
+pub use tokio_listener_windows::AutoResetEventAsyncListener;
+
