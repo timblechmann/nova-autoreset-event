@@ -11,13 +11,18 @@ keywords = ["event", "autoreset", "sync"]
 categories = ["concurrency", "os"]
 exclude = [".idea", ".git", ".gitignore", ".pre-commit-config.yaml"]
 
+[features]
+tokio = ["dep:tokio"]
+
 [dependencies]
+tokio = { version = "1", features = ["net", "sync", "rt"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["synchapi", "handleapi", "errhandlingapi", "winbase", "winerror"] }
+winapi = { version = "0.3", features = ["synchapi", "handleapi", "errhandlingapi", "winbase", "winerror", "minwindef", "threadpoollegacyapiset"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
+

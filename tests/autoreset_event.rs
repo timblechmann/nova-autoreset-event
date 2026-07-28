@@ -68,6 +68,82 @@ fn test_try_wait_for() {
     assert!(!event.try_wait());
 }
 
+#[cfg(feature = "tokio")]
+mod async_listener_tests {
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    use nova_autoreset_event::AutoResetEvent;
+
+    #[tokio::test]
+    async fn test_async_listener_basic() {
+        let event = Arc::new(AutoResetEvent::new().unwrap());
+        let listener = event.async_listener().unwrap();
+
+        let event_clone = event.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            event_clone.signal();
+        });
+
+        listener.wait().await.unwrap();
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_async_listener_multiple_signals() {
+        let event = Arc::new(AutoResetEvent::new().unwrap());
+        let listener = event.async_listener().unwrap();
+
+        for i in 0..3 {
+            assert!(
+                !event.try_wait(),
+                "Event should not be signaled at start of iteration {}",
+                i
+            );
+
+            let event_clone = event.clone();
+            let handle = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(30));
+                event_clone.signal();
+            });
+
+            listener.wait().await.unwrap();
+            handle.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_async_listener_already_signaled() {
+        let event = AutoResetEvent::new().unwrap();
+        let listener = event.async_listener().unwrap();
+
+        // Signal before awaiting
+        event.signal();
+
+        // Should return immediately
+        listener.wait().await.unwrap();
+
+        // Signal should have been consumed
+        assert!(!event.try_wait());
+    }
+
+    #[tokio::test]
+    async fn test_async_listener_independent_from_event() {
+        // Listener can be used independently; event is only borrowed, not consumed
+        let event = AutoResetEvent::new().unwrap();
+        let listener = event.async_listener().unwrap();
+
+        event.signal();
+        listener.wait().await.unwrap();
+
+        // Event itself still usable
+        event.signal();
+        assert!(event.try_wait());
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_tokio() {

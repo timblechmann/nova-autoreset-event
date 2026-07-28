@@ -123,6 +123,15 @@ impl AsFd for AutoResetEvent {
 }
 
 
+#[cfg(feature = "tokio")]
+impl AutoResetEvent {
+    /// Creates an [`AutoResetEventAsyncListener`](crate::AutoResetEventAsyncListener) that can
+    /// asynchronously wait for this event within a tokio runtime.
+    pub fn async_listener(&self) -> io::Result<crate::AutoResetEventAsyncListener<'_>> {
+        crate::AutoResetEventAsyncListener::new(self)
+    }
+}
+
 // It is safe to send an autoreset event to another thread. The underlying file descriptors are
 // kernel objects that can be used from any thread.
 unsafe impl Send for AutoResetEvent {}
