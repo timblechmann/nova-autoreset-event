@@ -25,6 +25,7 @@ use crate::AutoResetEvent;
 /// listener.wait().await.unwrap();
 /// # }
 /// ```
+#[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
 pub struct AutoResetEventAsyncListener<'a> {
     event: &'a AutoResetEvent,
     async_fd: AsyncFd<std::os::fd::BorrowedFd<'a>>,
@@ -34,7 +35,9 @@ impl<'a> AutoResetEventAsyncListener<'a> {
     pub(crate) fn new(event: &'a AutoResetEvent) -> io::Result<Self> {
         Ok(Self {
             event,
-            async_fd: AsyncFd::new(event.as_fd())?,
+            // SAFETY: the BorrowedFd is tied to the borrowed event, so the
+            // fd stays open and unchanged for the listener's lifetime.
+            async_fd: unsafe { AsyncFd::register(event.as_fd()) }.map_err(io::Error::from)?,
         })
     }
 
@@ -42,12 +45,17 @@ impl<'a> AutoResetEventAsyncListener<'a> {
     ///
     /// Returns once the event has been signalled and the signal consumed. If the event is already
     /// in the signalled state when this is called, it returns immediately.
+    #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
     pub async fn wait(&self) -> io::Result<()> {
-        let mut guard = self.async_fd.readable().await?;
-        // FD is ready — this won't block
-        self.event.wait();
-        // Clear tokio's cached readiness so the next call re-polls
-        guard.clear_ready();
-        Ok(())
+        loop {
+            let mut guard = self.async_fd.readable().await?;
+            // Another consumer may have taken the signal after readiness
+            // fired; only consume without blocking.
+            if self.event.try_wait() {
+                guard.clear_ready();
+                return Ok(());
+            }
+            guard.clear_ready();
+        }
     }
 }

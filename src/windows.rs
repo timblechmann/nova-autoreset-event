@@ -1,5 +1,3 @@
-#![cfg(windows)]
-
 use std::io;
 use std::os::windows::io::{
     AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle,
@@ -57,17 +55,7 @@ impl AutoResetEvent {
     /// If the event is already in the signalled state, this function will return `true` immediately
     /// and reset the event to the unsignalled state. Otherwise, it will return `false` immediately.
     pub fn try_wait(&self) -> bool {
-        let res = unsafe { WaitForSingleObject(self.handle.as_raw_handle() as HANDLE, 0) };
-
-        if res == WAIT_OBJECT_0 {
-            true
-        } else if res == WAIT_TIMEOUT {
-            false
-        } else {
-            // This should not happen
-            let err = unsafe { GetLastError() };
-            panic!("WaitForSingleObject failed with error {}", err);
-        }
+        self.try_wait_for(Duration::ZERO)
     }
 
     /// Tries to wait for the event to be signalled for a specified duration.
@@ -126,15 +114,8 @@ impl AutoResetEvent {
     /// Each call to [`AutoResetEventAsyncListener::wait`](crate::AutoResetEventAsyncListener::wait)
     /// registers a one-shot wait with the Windows thread pool via `RegisterWaitForSingleObject`.
     /// No tokio thread is blocked.
+    #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
     pub fn async_listener(&self) -> io::Result<crate::AutoResetEventAsyncListener<'_>> {
         crate::AutoResetEventAsyncListener::new(self)
     }
 }
-
-// It is safe to send an autoreset event to another thread. The underlying handle is a kernel
-// object that can be used from any thread.
-unsafe impl Send for AutoResetEvent {}
-
-// It is safe to share an autoreset event between threads. The underlying handle is a kernel
-// object that is thread-safe.
-unsafe impl Sync for AutoResetEvent {}
