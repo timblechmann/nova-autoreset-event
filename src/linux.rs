@@ -127,12 +127,17 @@ impl AutoResetEvent {
         loop {
             let millis = if first {
                 first = false;
-                timeout.as_millis().min(libc::c_int::MAX as u128) as libc::c_int
+                timeout
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    .min(libc::c_int::MAX as u128) as libc::c_int
             } else {
                 match timeout.checked_sub(start.elapsed()) {
-                    Some(remaining) if !remaining.is_zero() => {
-                        remaining.as_millis().min(libc::c_int::MAX as u128) as libc::c_int
-                    }
+                    Some(remaining) if !remaining.is_zero() => remaining
+                        .as_nanos()
+                        .div_ceil(1_000_000)
+                        .min(libc::c_int::MAX as u128)
+                        as libc::c_int,
                     _ => return false,
                 }
             };
@@ -202,6 +207,10 @@ impl AsFd for AutoResetEvent {
 impl AutoResetEvent {
     /// Creates an [`AutoResetEventAsyncListener`](crate::AutoResetEventAsyncListener) that can
     /// asynchronously wait for this event within a tokio runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a tokio runtime with IO enabled.
     #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
     pub fn async_listener(&self) -> io::Result<crate::AutoResetEventAsyncListener<'_>> {
         crate::AutoResetEventAsyncListener::new(self)

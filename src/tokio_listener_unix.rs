@@ -1,6 +1,7 @@
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 
+use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
 use crate::AutoResetEvent;
@@ -28,17 +29,17 @@ use crate::AutoResetEvent;
 #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
 pub struct AutoResetEventAsyncListener<'a> {
     event: &'a AutoResetEvent,
-    async_fd: AsyncFd<std::os::fd::BorrowedFd<'a>>,
+    async_fd: AsyncFd<OwnedFd>,
 }
 
 impl<'a> AutoResetEventAsyncListener<'a> {
     pub(crate) fn new(event: &'a AutoResetEvent) -> io::Result<Self> {
-        Ok(Self {
-            event,
-            // SAFETY: the BorrowedFd is tied to the borrowed event, so the
-            // fd stays open and unchanged for the listener's lifetime.
-            async_fd: unsafe { AsyncFd::register(event.as_fd()) }.map_err(io::Error::from)?,
-        })
+        let fd = event.as_fd().try_clone_to_owned()?;
+        // SAFETY: the AsyncFd owns the duplicated fd, so it stays open and
+        // unchanged for as long as it is registered.
+        let async_fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+            .map_err(io::Error::from)?;
+        Ok(Self { event, async_fd })
     }
 
     /// Asynchronously waits for the event to be signalled.

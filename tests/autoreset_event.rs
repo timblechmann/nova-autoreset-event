@@ -68,6 +68,22 @@ fn test_try_wait_for() {
     assert!(!event.try_wait());
 }
 
+#[test]
+fn test_try_wait_for_submillisecond() {
+    let event = AutoResetEvent::new().unwrap();
+    let timeout = Duration::from_micros(500);
+    let start = std::time::Instant::now();
+    assert!(!event.try_wait_for(timeout));
+    assert!(start.elapsed() >= timeout);
+}
+
+#[test]
+fn test_try_wait_for_huge_timeout() {
+    let event = AutoResetEvent::new().unwrap();
+    event.signal();
+    assert!(event.try_wait_for(Duration::MAX));
+}
+
 #[cfg(feature = "tokio")]
 mod async_listener_tests {
     use std::sync::Arc;
@@ -127,6 +143,21 @@ mod async_listener_tests {
 
         // Signal should have been consumed
         assert!(!event.try_wait());
+    }
+
+    #[tokio::test]
+    async fn test_two_async_listeners() {
+        let event = AutoResetEvent::new().unwrap();
+        let first = event.async_listener().unwrap();
+        let second = event.async_listener().unwrap();
+
+        for listener in [&first, &second, &first] {
+            event.signal();
+            tokio::time::timeout(Duration::from_secs(2), listener.wait())
+                .await
+                .expect("listener did not wake")
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -251,6 +282,39 @@ fn test_multiple_waiters_exactly_one_wakes() {
     for waiter in waiters {
         waiter.join().unwrap();
     }
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn test_async_wait_future_is_send() {
+    fn assert_send<T: Send>(_: T) {}
+    #[allow(dead_code)]
+    fn check(event: &AutoResetEvent) {
+        let listener = event.async_listener().unwrap();
+        assert_send(async move { listener.wait().await });
+    }
+}
+
+#[cfg(all(feature = "tokio", windows))]
+#[tokio::test]
+async fn test_cancelled_async_wait_keeps_signal() {
+    use std::future::Future;
+    use std::task::Poll;
+
+    let event = AutoResetEvent::new().unwrap();
+    let listener = event.async_listener().unwrap();
+    event.signal();
+
+    let mut future = Box::pin(listener.wait());
+    std::future::poll_fn(|cx| {
+        let _ = future.as_mut().poll(cx);
+        Poll::Ready(())
+    })
+    .await;
+    thread::sleep(Duration::from_millis(50));
+    drop(future);
+
+    assert!(event.try_wait());
 }
 
 #[cfg(all(feature = "tokio", unix))]
