@@ -24,6 +24,24 @@ unsafe extern "system" fn wait_callback(ctx: PVOID, _timed_out: BOOLEAN) {
     }
 }
 
+struct WaitRegistration {
+    data_ptr: *mut CallbackData,
+    wait_handle: HANDLE,
+}
+
+impl Drop for WaitRegistration {
+    fn drop(&mut self) {
+        // SAFETY: INVALID_HANDLE_VALUE blocks until all in-flight callbacks
+        // complete, after which the thread pool no longer accesses data_ptr.
+        unsafe {
+            UnregisterWaitEx(self.wait_handle, INVALID_HANDLE_VALUE as HANDLE);
+        }
+        // SAFETY: callback completion is guaranteed above; ownership of the
+        // box is regained here.
+        let _ = unsafe { Box::from_raw(self.data_ptr) };
+    }
+}
+
 /// An async listener for an [`AutoResetEvent`] that integrates with the tokio runtime.
 ///
 /// Obtained via [`AutoResetEvent::async_listener`]. The listener borrows the event and cannot
@@ -46,6 +64,7 @@ unsafe extern "system" fn wait_callback(ctx: PVOID, _timed_out: BOOLEAN) {
 /// listener.wait().await.unwrap();
 /// # }
 /// ```
+#[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
 pub struct AutoResetEventAsyncListener<'a> {
     event: &'a AutoResetEvent,
 }
@@ -59,6 +78,7 @@ impl<'a> AutoResetEventAsyncListener<'a> {
     ///
     /// Returns once the event has been signalled and the signal consumed. If the event is already
     /// in the signalled state when this is called, it returns immediately.
+    #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
     pub async fn wait(&self) -> io::Result<()> {
         let (tx, rx) = oneshot::channel::<()>();
 
@@ -88,26 +108,24 @@ impl<'a> AutoResetEventAsyncListener<'a> {
             return Err(io::Error::last_os_error());
         }
 
+        // Cleanup runs here on completion and in Drop if the future is
+        // cancelled while awaiting.
+        let registration = WaitRegistration {
+            data_ptr: data_ptr as *mut CallbackData,
+            wait_handle,
+        };
+
         // Await the signal
         let result = rx.await;
 
-        // Unregister. INVALID_HANDLE_VALUE blocks until all in-flight callbacks complete,
-        // ensuring `data_ptr` is safe to drop after this returns.
-        unsafe {
-            UnregisterWaitEx(wait_handle, INVALID_HANDLE_VALUE as HANDLE);
-        }
-
-        // Reclaim the callback data box (callback may have taken `sender` but left the box)
-        let _ = unsafe { Box::from_raw(data_ptr as *mut CallbackData) };
+        drop(registration);
 
         match result {
             Ok(()) => Ok(()),
-            Err(_) => {
-                Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "async_listener wait cancelled",
-                ))
-            }
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::Other,
+                "async_listener wait cancelled",
+            )),
         }
     }
 }
