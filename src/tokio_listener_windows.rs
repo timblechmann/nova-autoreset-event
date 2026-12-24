@@ -5,9 +5,9 @@ use std::ptr;
 use tokio::sync::oneshot;
 
 use winapi::shared::minwindef::ULONG;
-use winapi::um::winbase::RegisterWaitForSingleObject;
-use winapi::um::threadpoollegacyapiset::UnregisterWaitEx;
 use winapi::um::handleapi::INVALID_HANDLE_VALUE;
+use winapi::um::threadpoollegacyapiset::UnregisterWaitEx;
+use winapi::um::winbase::RegisterWaitForSingleObject;
 use winapi::um::winnt::{BOOLEAN, HANDLE, PVOID, WT_EXECUTEONLYONCE};
 
 use crate::AutoResetEvent;
@@ -77,7 +77,7 @@ impl<'a> AutoResetEventAsyncListener<'a> {
                 handle,
                 Some(wait_callback),
                 data_ptr,
-                u32::MAX as ULONG,  // INFINITE
+                u32::MAX as ULONG, // INFINITE
                 WT_EXECUTEONLYONCE,
             )
         };
@@ -102,8 +102,12 @@ impl<'a> AutoResetEventAsyncListener<'a> {
 
         match result {
             Ok(()) => Ok(()),
-            Err(_) => Err(io::Error::new(io::ErrorKind::Other, "async_listener wait cancelled")),
+            Err(_) => {
+                Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "async_listener wait cancelled",
+                ))
+            }
         }
     }
 }
-
