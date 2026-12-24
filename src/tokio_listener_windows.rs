@@ -24,21 +24,75 @@ unsafe extern "system" fn wait_callback(ctx: PVOID, _timed_out: BOOLEAN) {
     }
 }
 
-struct WaitRegistration {
+struct WaitRegistration<'a> {
+    event: &'a AutoResetEvent,
     data_ptr: *mut CallbackData,
     wait_handle: HANDLE,
+    delivered: bool,
 }
 
-impl Drop for WaitRegistration {
+// SAFETY: the wait handle and callback data are not tied to the creating
+// thread, and only this struct releases them.
+unsafe impl Send for WaitRegistration<'_> {}
+
+impl<'a> WaitRegistration<'a> {
+    fn new(event: &'a AutoResetEvent) -> io::Result<(Self, oneshot::Receiver<()>)> {
+        let (tx, rx) = oneshot::channel::<()>();
+
+        // Heap-allocate the callback state; ownership transfers to the callback
+        let data = Box::new(CallbackData { sender: Some(tx) });
+        let data_ptr = Box::into_raw(data) as PVOID;
+
+        let handle = event.as_raw_handle() as HANDLE;
+
+        // RegisterWaitForSingleObject writes the registration handle here synchronously
+        let mut wait_handle: HANDLE = ptr::null_mut();
+
+        // SAFETY: wait_handle is a valid out-pointer; handle, callback and
+        // data_ptr remain valid for the registration's lifetime.
+        let res = unsafe {
+            RegisterWaitForSingleObject(
+                &mut wait_handle,
+                handle,
+                Some(wait_callback),
+                data_ptr,
+                u32::MAX as ULONG, // INFINITE
+                WT_EXECUTEONLYONCE,
+            )
+        };
+
+        if res == 0 {
+            // Registration failed — reclaim the data box so it doesn't leak.
+            // SAFETY: registration failed, so the callback will never run.
+            let _ = unsafe { Box::from_raw(data_ptr as *mut CallbackData) };
+            return Err(io::Error::last_os_error());
+        }
+
+        let registration = Self {
+            event,
+            data_ptr: data_ptr as *mut CallbackData,
+            wait_handle,
+            delivered: false,
+        };
+        Ok((registration, rx))
+    }
+}
+
+impl Drop for WaitRegistration<'_> {
     fn drop(&mut self) {
         // SAFETY: INVALID_HANDLE_VALUE blocks until all in-flight callbacks
-        // complete, after which the thread pool no longer accesses data_ptr.
-        unsafe {
-            UnregisterWaitEx(self.wait_handle, INVALID_HANDLE_VALUE as HANDLE);
+        // complete.
+        let res = unsafe { UnregisterWaitEx(self.wait_handle, INVALID_HANDLE_VALUE as HANDLE) };
+        if res == 0 {
+            // The callback may still run: leak the data instead of freeing it.
+            return;
         }
-        // SAFETY: callback completion is guaranteed above; ownership of the
-        // box is regained here.
-        let _ = unsafe { Box::from_raw(self.data_ptr) };
+        // SAFETY: no callback can run anymore, so ownership of the box is ours.
+        let data = unsafe { Box::from_raw(self.data_ptr) };
+        // The callback consumed the signal but nobody observed it: restore it.
+        if !self.delivered && data.sender.is_none() {
+            self.event.signal();
+        }
     }
 }
 
@@ -78,54 +132,14 @@ impl<'a> AutoResetEventAsyncListener<'a> {
     ///
     /// Returns once the event has been signalled and the signal consumed. If the event is already
     /// in the signalled state when this is called, it returns immediately.
+    ///
+    /// This method is cancel safe: dropping the future does not lose a signal.
     #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
     pub async fn wait(&self) -> io::Result<()> {
-        let (tx, rx) = oneshot::channel::<()>();
-
-        // Heap-allocate the callback state; ownership transfers to the callback
-        let data = Box::new(CallbackData { sender: Some(tx) });
-        let data_ptr = Box::into_raw(data) as PVOID;
-
-        let handle = self.event.as_raw_handle() as HANDLE;
-
-        // RegisterWaitForSingleObject writes the registration handle here synchronously
-        let mut wait_handle: HANDLE = ptr::null_mut();
-
-        let res = unsafe {
-            RegisterWaitForSingleObject(
-                &mut wait_handle,
-                handle,
-                Some(wait_callback),
-                data_ptr,
-                u32::MAX as ULONG, // INFINITE
-                WT_EXECUTEONLYONCE,
-            )
-        };
-
-        if res == 0 {
-            // Registration failed — reclaim the data box so it doesn't leak
-            let _ = unsafe { Box::from_raw(data_ptr as *mut CallbackData) };
-            return Err(io::Error::last_os_error());
-        }
-
-        // Cleanup runs here on completion and in Drop if the future is
-        // cancelled while awaiting.
-        let registration = WaitRegistration {
-            data_ptr: data_ptr as *mut CallbackData,
-            wait_handle,
-        };
-
-        // Await the signal
-        let result = rx.await;
-
-        drop(registration);
-
-        match result {
-            Ok(()) => Ok(()),
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::Other,
-                "async_listener wait cancelled",
-            )),
-        }
+        let (mut registration, rx) = WaitRegistration::new(self.event)?;
+        rx.await
+            .map_err(|_| io::Error::other("async_listener wait cancelled"))?;
+        registration.delivered = true;
+        Ok(())
     }
 }

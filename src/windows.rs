@@ -3,7 +3,7 @@ use std::os::windows::io::{
     AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle,
 };
 use std::ptr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use winapi::shared::minwindef::{FALSE, TRUE};
 use winapi::shared::winerror::WAIT_TIMEOUT;
@@ -64,17 +64,26 @@ impl AutoResetEvent {
     /// and reset the event to the unsignalled state. If the event is signalled within the timeout,
     /// it will return `true`. Otherwise, it will return `false`.
     pub fn try_wait_for(&self, timeout: Duration) -> bool {
-        let millis = timeout.as_millis().min(u32::MAX as u128) as u32;
-        let res = unsafe { WaitForSingleObject(self.handle.as_raw_handle() as HANDLE, millis) };
+        let start = Instant::now();
+        loop {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let millis = remaining
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min((u32::MAX - 1) as u128) as u32;
+            // SAFETY: handle is ours and millis is a valid timeout.
+            let res = unsafe { WaitForSingleObject(self.handle.as_raw_handle() as HANDLE, millis) };
 
-        if res == WAIT_OBJECT_0 {
-            true
-        } else if res == WAIT_TIMEOUT {
-            false
-        } else {
-            // This should not happen
-            let err = unsafe { GetLastError() };
-            panic!("WaitForSingleObject failed with error {}", err);
+            if res == WAIT_OBJECT_0 {
+                return true;
+            } else if res != WAIT_TIMEOUT {
+                // This should not happen
+                // SAFETY: GetLastError only reads thread-local error state.
+                let err = unsafe { GetLastError() };
+                panic!("WaitForSingleObject failed with error {}", err);
+            } else if start.elapsed() >= timeout {
+                return false;
+            }
         }
     }
 

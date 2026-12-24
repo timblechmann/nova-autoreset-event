@@ -90,10 +90,14 @@ impl AutoResetEvent {
     }
 
     /// Drains the pipe and returns `true` if a signal was consumed.
+    ///
+    /// The drain is bounded so that concurrent signallers cannot keep the caller here.
     fn consume(&self) -> bool {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 1024];
         let mut consumed = false;
-        loop {
+        // 64 reads cover a full 64 KiB pipe.
+        let mut reads = 0;
+        while reads < 64 {
             // SAFETY: buf is a valid buffer; fd is ours.
             let ret = unsafe {
                 libc::read(
@@ -102,20 +106,23 @@ impl AutoResetEvent {
                     buf.len(),
                 )
             };
-            if ret > 0 {
-                consumed = true;
+            if ret >= 0 {
+                consumed |= ret > 0;
+                // A short read means the pipe is empty.
+                if (ret as usize) < buf.len() {
+                    break;
+                }
+                reads += 1;
                 continue;
-            }
-            if ret == 0 {
-                return consumed;
             }
             let err = io::Error::last_os_error();
             match err.kind() {
                 io::ErrorKind::Interrupted => continue,
-                io::ErrorKind::WouldBlock => return consumed,
+                io::ErrorKind::WouldBlock => break,
                 _ => panic!("read failed with error {err}"),
             }
         }
+        consumed
     }
 
     /// Waits for the event to be signalled.
@@ -156,12 +163,17 @@ impl AutoResetEvent {
         loop {
             let millis = if first {
                 first = false;
-                timeout.as_millis().min(libc::c_int::MAX as u128) as libc::c_int
+                timeout
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    .min(libc::c_int::MAX as u128) as libc::c_int
             } else {
                 match timeout.checked_sub(start.elapsed()) {
-                    Some(remaining) if !remaining.is_zero() => {
-                        remaining.as_millis().min(libc::c_int::MAX as u128) as libc::c_int
-                    }
+                    Some(remaining) if !remaining.is_zero() => remaining
+                        .as_nanos()
+                        .div_ceil(1_000_000)
+                        .min(libc::c_int::MAX as u128)
+                        as libc::c_int,
                     _ => return false,
                 }
             };
@@ -229,6 +241,10 @@ impl AsFd for AutoResetEvent {
 impl AutoResetEvent {
     /// Creates an [`AutoResetEventAsyncListener`](crate::AutoResetEventAsyncListener) that can
     /// asynchronously wait for this event within a tokio runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a tokio runtime with IO enabled.
     #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
     pub fn async_listener(&self) -> io::Result<crate::AutoResetEventAsyncListener<'_>> {
         crate::AutoResetEventAsyncListener::new(self)

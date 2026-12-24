@@ -18,6 +18,9 @@ enum KeventOutcome {
     Interrupted,
 }
 
+/// Longest single kevent sleep; larger timeouts are rejected with EINVAL.
+const MAX_KEVENT_TIMEOUT: Duration = Duration::from_secs(86_400);
+
 // SAFETY: fd is a valid file descriptor owned by the caller.
 unsafe fn set_nonblock_cloexec(fd: RawFd) -> io::Result<()> {
     // SAFETY: fd is valid for the duration of the call.
@@ -93,9 +96,9 @@ impl AutoResetEvent {
         let mut ke: libc::kevent = unsafe { std::mem::zeroed() };
 
         let ts = timeout.map(|timeout| {
-            let secs = timeout.as_secs().min(i64::MAX as u64);
+            let timeout = timeout.min(MAX_KEVENT_TIMEOUT);
             libc::timespec {
-                tv_sec: secs as libc::time_t,
+                tv_sec: timeout.as_secs() as libc::time_t,
                 tv_nsec: timeout.subsec_nanos() as libc::c_long,
             }
         });
@@ -130,10 +133,14 @@ impl AutoResetEvent {
     }
 
     /// Drains the pipe and returns `true` if a signal was consumed.
+    ///
+    /// The drain is bounded so that concurrent signallers cannot keep the caller here.
     fn consume(&self) -> bool {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 1024];
         let mut consumed = false;
-        loop {
+        // 64 reads cover a full 64 KiB pipe.
+        let mut reads = 0;
+        while reads < 64 {
             // SAFETY: buf is a valid buffer; fd is ours.
             let ret = unsafe {
                 libc::read(
@@ -142,20 +149,23 @@ impl AutoResetEvent {
                     buf.len(),
                 )
             };
-            if ret > 0 {
-                consumed = true;
+            if ret >= 0 {
+                consumed |= ret > 0;
+                // A short read means the pipe is empty.
+                if (ret as usize) < buf.len() {
+                    break;
+                }
+                reads += 1;
                 continue;
-            }
-            if ret == 0 {
-                return consumed;
             }
             let err = io::Error::last_os_error();
             match err.kind() {
                 io::ErrorKind::Interrupted => continue,
-                io::ErrorKind::WouldBlock => return consumed,
+                io::ErrorKind::WouldBlock => break,
                 _ => panic!("read failed with error {err}"),
             }
         }
+        consumed
     }
 
     /// Waits for the event to be signalled.
@@ -213,7 +223,11 @@ impl AutoResetEvent {
                     }
                     // Another thread consumed the signal; retry until deadline.
                 }
-                KeventOutcome::Timeout => return false,
+                KeventOutcome::Timeout => {
+                    if remaining <= MAX_KEVENT_TIMEOUT {
+                        return false;
+                    }
+                }
                 KeventOutcome::Interrupted => continue,
             }
         }
@@ -267,6 +281,10 @@ impl AutoResetEvent {
     /// asynchronously wait for this event within a tokio runtime.
     ///
     /// The listener polls the pipe read-end, which is written to by [`signal`](Self::signal).
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a tokio runtime with IO enabled.
     #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
     pub fn async_listener(&self) -> io::Result<crate::AutoResetEventAsyncListener<'_>> {
         crate::AutoResetEventAsyncListener::new(self)
